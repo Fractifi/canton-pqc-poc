@@ -41,6 +41,6 @@ The script checks the archive's SHA-256, then starts an in-memory network bound 
 
 ## About
 
-[Greywick](https://greywick.digital) builds tokenization engines on Canton. Its free tool at [pubkeycheck.greywick.digital](https://pubkeycheck.greywick.digital) shows whether a wallet address has exposed its public key. To talk to us, [book a call](https://cal.com/greywick.digital/30min).
+[Greywick Digital](https://greywick.digital) builds tokenization engines on Canton. Its free tool at [pubkeycheck.greywick.digital](https://pubkeycheck.greywick.digital) shows whether a wallet address has exposed its public key. To talk to us, [book a call](https://cal.com/greywick.digital/30min).
 
 Licensed under the [Apache License 2.0](LICENSE).
