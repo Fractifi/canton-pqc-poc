@@ -1,0 +1,100 @@
+import com.daml.ledger.api.v2.transaction_filter._
+import com.daml.ledger.api.v2.transaction_filter.TransactionShape.TRANSACTION_SHAPE_ACS_DELTA
+import com.digitalasset.canton.console.InstanceReference
+import com.digitalasset.canton.protocol.{SynchronizerLimits, UpdateId}
+import com.digitalasset.canton.protocol.messages.{ConfirmationResponses, ConfirmationResultMessage, SignedProtocolMessage}
+import com.digitalasset.canton.sequencing.protocol._
+import com.digitalasset.canton.util.MaxBytesToDecompress
+import com.google.protobuf.ByteString
+
+val pv = ProtocolVersion.tryCreate("38")
+val keySpec = SigningKeySpec.MlDsa65
+val algorithm = SigningAlgorithmSpec.MlDsa65
+val signing = SigningSchemeConfig(
+  keys = CryptoSchemeConfig(default = Some(keySpec), allowed = Some(NonEmpty.mk(Set, keySpec: SigningKeySpec))),
+  algorithms = CryptoSchemeConfig(default = Some(algorithm), allowed = Some(NonEmpty.mk(Set, algorithm: SigningAlgorithmSpec))),
+)
+val parameters = StaticSynchronizerParameters.defaults(CryptoConfig(enableExperimental = true, signing = signing), pv)
+nodes.local.start()
+val sid = bootstrap.synchronizer("pq-local", Seq(sequencer1), Seq(mediator1), Seq(sequencer1), PositiveInt.one, parameters)
+participant1.synchronizers.connect_local(sequencer1, alias = "pq-local")
+println(s"POC network=${sid.toProtoPrimitive} pv=$pv utc=${Instant.now()} signing=${parameters.requiredSigningSpecs}")
+
+def reportSignature(label: String, signature: Signature): Unit = {
+  require(signature.signingAlgorithmSpec.contains(algorithm))
+  require(signature.signatureDelegation.isEmpty)
+  println(s"POC $label signature_algorithm=${algorithm.name} signature_bytes=${signature.toProtoV30.signature.size} signer=${signature.authorizingLongTermKey.toProtoPrimitive}")
+}
+
+def readNode(node: InstanceReference, member: Member): Set[Fingerprint] = {
+  val root = member.namespace.fingerprint
+  val vault = node.keys.public.list().map(_.publicKey).collect { case key: SigningPublicKey => key }.toList
+  require(vault.exists(_.fingerprint == root))
+  require(vault.forall(_.keySpec == keySpec))
+  vault.foreach { key =>
+    println(s"POC node=${node.name} role=${if (key.fingerprint == root) "namespace-root" else "signing"} fingerprint=${key.fingerprint.toProtoPrimitive} spec=${key.keySpec.name} spki_bytes=${key.toProtoV30.toOption.get.publicKey.size} usage=${key.usage}")
+  }
+  val certificate = participant1.topology.transactions.list(store = TopologyStoreId.Synchronizer(sid), filterMappings = Seq(NamespaceDelegation.code), filterNamespace = root.toProtoPrimitive)
+    .result.map(_.transaction).filter(NamespaceDelegation.isRootCertificate)
+  require(certificate.size == 1, s"expected one active root certificate for ${node.name}, found ${certificate.size}")
+  val rootCertificate = certificate.head
+  require(rootCertificate.signatures.forall(_.authorizingLongTermKey == root))
+  println(s"POC node=${node.name} namespace_certificate_serial=${rootCertificate.serial.value} hash=${rootCertificate.hash.hash.toHexString} observed_utc=${Instant.now()}")
+  rootCertificate.signatures.foreach(s => reportSignature(s"node=${node.name} namespace_certificate", s.signature))
+  val mapped = participant1.topology.owner_to_key_mappings.list(store = Some(sid), filterKeyOwnerUid = member.uid.toProtoPrimitive)
+    .filter(_.item.member == member).flatMap(_.item.keys).collect { case key: SigningPublicKey => key }.toList
+  require(mapped.nonEmpty && mapped.forall(key => key.keySpec == keySpec && vault.exists(_.fingerprint == key.fingerprint)))
+  mapped.map(_.fingerprint).toSet
+}
+
+val participantKeys = readNode(participant1, participant1.id)
+readNode(sequencer1, sequencer1.id)
+val mediatorKeys = readNode(mediator1, mediator1.id)
+val allocated = participant1.ledger_api.parties.allocate("pq-demo", synchronizerId = Some(sid.logical))
+val party = allocated.party
+require(allocated.isLocal && party.namespace == participant1.id.namespace)
+val mappings = participant1.topology.party_to_participant_mappings.list(sid, filterParty = party.toProtoPrimitive)
+  .filter(_.item.partyId == party)
+require(mappings.size == 1 && mappings.head.context.serial == PositiveInt.one)
+val mapping = mappings.head.context
+println(s"POC party=${party.toProtoPrimitive} participant_namespace=${party.namespace.fingerprint.toProtoPrimitive} mapping_serial=${mapping.serial.value} hash=${mapping.transactionHash.hash.toHexString} sequenced_utc=${mapping.sequenced} effective_utc=${mapping.validFrom}")
+
+val commandId = "one-inert-create"
+val command = new Ping("synthetic-pq-local", party.toLf, party.toLf).create.commands.asScala.toSeq
+val created = participant1.ledger_api.javaapi.commands.submit(Seq(party), command, commandId = commandId)
+val expectedId = created.getUpdateId
+val eventFormat = EventFormat(Map(party.toLf -> Filters(Nil)), None, false, None)
+val updateFormat = UpdateFormat(Some(TransactionFormat(Some(eventFormat), TRANSACTION_SHAPE_ACS_DELTA)), None, None, None)
+val readBack = participant1.ledger_api.updates.update_by_id(expectedId, updateFormat).get
+require(readBack.updateId == expectedId && readBack.commandId.contains(commandId))
+val events = readBack.createEvents.toList
+require(events.size == 1 && events.head.getTemplateId.entityName == "Ping")
+println(s"POC ledger_update_id=$expectedId template=${events.head.getTemplateId} observed_utc=${Instant.now()} update_readback=matched")
+
+val limits = SynchronizerLimits.default
+val context = SubmissionRequestDeserializationContext(
+  DecompressionPolicy.Cumulative(MaxBytesToDecompress(NonNegativeInt.tryCreate(16 * 1024 * 1024))), limits,
+)
+val hashOps = new HashOps { override val defaultHashAlgorithm = HashAlgorithm.Sha256 }
+val log = scala.io.Source.fromFile("proof.log")
+val payloads = try log.getLines().filter(_.contains("Received sendAsync from ")).map(_.split(" with payload ", 2)(1).takeWhile(!_.isWhitespace)).toList finally log.close()
+val requests = payloads.map(p => SubmissionRequest.fromByteString(pv, context)(ByteString.copyFrom(java.util.Base64.getDecoder.decode(p))).fold(e => sys.error(e.toString), identity))
+val observed = requests.flatMap(_.batch.envelopes).flatMap(_.toOpenEnvelope(hashOps, limits, pv).toOption).flatMap { envelope =>
+  envelope.protocolMessage match {
+    case signed: SignedProtocolMessage[_] => signed.message match {
+      case response: ConfirmationResponses if UpdateId.fromRootHash(response.rootHash).toHexString == expectedId =>
+        Some(("participant_confirmation", participantKeys, signed.signatures.toList))
+      case result: ConfirmationResultMessage if UpdateId.fromRootHash(result.rootHash).toHexString == expectedId =>
+        Some(("mediator_verdict", mediatorKeys, signed.signatures.toList))
+      case _ => None
+    }
+    case _ => None
+  }
+}
+require(observed.map(_._1).toSet == Set("participant_confirmation", "mediator_verdict"))
+observed.foreach { case (kind, fingerprints, signatures) =>
+  signatures.foreach { signature =>
+    require(fingerprints.contains(signature.authorizingLongTermKey))
+    reportSignature(s"$kind ledger_update_id=$expectedId observed_utc=${Instant.now()}", signature)
+  }
+}
